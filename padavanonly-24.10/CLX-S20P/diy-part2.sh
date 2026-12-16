@@ -1,4 +1,3 @@
-
 #!/bin/bash
 #
 # Copyright (c) 2019-2020 P3TERX <https://p3terx.com>
@@ -607,6 +606,7 @@ if [ -d package/myapp ]; then
     python3 - > "$DIRECT_PACKAGE_LIST" <<'PY_DIRECT_PACKAGES'
 from pathlib import Path
 import re
+import shutil
 import sys
 
 def package_names(makefile):
@@ -629,12 +629,31 @@ def package_names(makefile):
     return names
 
 owners = {}
-for makefile in Path('package/myapp').rglob('Makefile'):
-    for name in package_names(makefile):
+# Individual upstream recipes take precedence over PassWall's dependency
+# collection. Discard a collection recipe only when all its packages remain
+# available, so overlapping recipes can never silently remove unique outputs.
+recipes = sorted(Path('package/myapp').rglob('Makefile'),
+                 key=lambda p: (p.parts[2] == 'passwall-packages', str(p)))
+discard = []
+for makefile in recipes:
+    names = package_names(makefile)
+    conflicts = {name: owners[name] for name in names if name in owners}
+    if conflicts:
+        if makefile.parts[2] != 'passwall-packages':
+            raise SystemExit('Duplicate individual upstream recipes: ' + str(makefile) + ': ' + str(conflicts))
+        unique = names - owners.keys()
+        if unique:
+            raise SystemExit('Overlapping collection recipe also defines unique packages; split it before building: '
+                             + str(makefile) + ': ' + ', '.join(sorted(unique)))
+        print('Source priority: individual upstream > PassWall collection; excluded ' +
+              str(makefile.parent) + '; retained ' + str(conflicts), file=sys.stderr)
+        discard.append(makefile.parent)
+        continue
+    for name in names:
         owner = str(makefile.resolve())
-        if name in owners and owners[name] != owner:
-            raise SystemExit('Duplicate direct package ' + name + ': ' + owners[name] + ' / ' + owner)
         owners[name] = owner
+for directory in discard:
+    shutil.rmtree(directory)
 
 # Feed entry names are recipe directory names, which can differ from binary
 # package names (open-app-filter/appfilter, quectel_cm_5G/quectel-cm, etc.).
@@ -643,8 +662,13 @@ for entry in Path('package/feeds').glob('*/*'):
     makefile = entry / 'Makefile'
     if not entry.is_symlink() or not makefile.is_file():
         continue
-    duplicates = set(owners) & package_names(makefile)
+    names = package_names(makefile)
+    duplicates = set(owners) & names
     if duplicates:
+        unique = names - owners.keys()
+        if unique:
+            raise SystemExit('Overlapping feed recipe also defines unique packages; split it before building: '
+                             + str(entry) + ': ' + ', '.join(sorted(unique)))
         print('Direct source selected; removed ' + str(entry) + ': ' + ', '.join(sorted(duplicates)), file=sys.stderr)
         entry.unlink()
 for name in sorted(owners):

@@ -7,6 +7,22 @@ set -eo pipefail
 
 echo "DIY1 - 下载第三方插件"
 
+# Subdirectory imports lose their .git metadata when the temporary clone is
+# removed. Record their exact source revisions before moving the recipes.
+IMPORT_LOG_DIR="${GITHUB_WORKSPACE:-$PWD}/build-logs"
+mkdir -p "$IMPORT_LOG_DIR"
+IMPORTED_SOURCE_LOG="$IMPORT_LOG_DIR/imported-source-commits.txt"
+printf 'repository_url\tcommit\timported_package_directories\n' > "$IMPORTED_SOURCE_LOG"
+record_imported_source()
+{
+    local directory="$1"
+    local url commit
+    shift
+    url=$(git -C "$directory" remote get-url origin)
+    commit=$(git -C "$directory" rev-parse HEAD)
+    printf '%s\t%s\t%s\n' "$url" "$commit" "$*" >> "$IMPORTED_SOURCE_LOG"
+}
+
 mkdir -p package/myapp
 cd package/myapp
 
@@ -173,6 +189,11 @@ grep -E '^PKG_(NAME|VERSION|RELEASE|ARCH|LICENSE):=' \
 
 echo "eMMC-Health 检查通过"
 
+# LuCI 24.10 ships the view/fs JavaScript modules in luci-base. The newer
+# luci-js-deps split package is absent from this branch; keep luci-base/rpcd.
+sed -i '/^[[:space:]]*DEPENDS[[:space:]]*:=/s/[[:space:]]+luci-js-deps\([[:space:]]\|$\)/\1/g' \
+    luci-app-emmc-health/Makefile
+
 
 ###############################################################################
 # Vantage LuCI 主题 + 仪表盘
@@ -204,6 +225,7 @@ for pkg in luci-theme-vantage luci-app-vantage; do
 done
 
 # 将两个软件包放到 package/myapp 一级目录
+record_imported_source "$VANTAGE_TMP" luci-theme-vantage luci-app-vantage
 mv "$VANTAGE_TMP/luci-theme-vantage" ./luci-theme-vantage
 mv "$VANTAGE_TMP/luci-app-vantage" ./luci-app-vantage
 
@@ -223,12 +245,16 @@ git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git luci-theme
 
 FLUENT_TMP=.luci-theme-fluent-src
 git clone --depth 1 https://github.com/LazuliKao/luci-theme-fluent.git "$FLUENT_TMP"
+FLUENT_PACKAGES=()
 for source in "$FLUENT_TMP"/package/*; do
     [ -d "$source" ] || continue
     destination=$(basename "$source")
     [ ! -e "$destination" ] || { echo "Duplicate direct source: $destination" >&2; exit 1; }
+    FLUENT_PACKAGES+=("$destination")
     mv "$source" "$destination"
 done
+test "${#FLUENT_PACKAGES[@]}" -gt 0
+record_imported_source "$FLUENT_TMP" "${FLUENT_PACKAGES[@]}"
 rm -rf "$FLUENT_TMP"
 
 # FUjr's feed now supplies qmodem, not the requested luci-app-modem.
@@ -236,12 +262,21 @@ rm -rf "$FLUENT_TMP"
 # Import only these packages; the repository also contains unrelated ROOTer trees.
 MODEM_TMP=.siriling-modem-src
 git clone --depth 1 -b main https://github.com/Siriling/5G-Modem-Support.git "$MODEM_TMP"
-for pkg in luci-app-modem quectel_MHI quectel_cm_5G; do
+record_imported_source "$MODEM_TMP" luci-app-modem quectel_MHI quectel_cm_5G ndisc
+for pkg in luci-app-modem quectel_MHI quectel_cm_5G ndisc; do
     test -f "$MODEM_TMP/$pkg/Makefile"
     [ ! -e "$pkg" ] || { echo "Duplicate modem source: $pkg" >&2; exit 1; }
     mv "$MODEM_TMP/$pkg" "$pkg"
 done
 rm -rf "$MODEM_TMP"
+# The original modem ndisc recipe references the unavailable 1.0.2 archive.
+# Retain its ndisc6/rdisc6 packages using the verified Debian upstream source.
+sed -i \
+    -e 's/^PKG_VERSION:=.*/PKG_VERSION:=1.0.8/' \
+    -e 's|^PKG_SOURCE:=.*|PKG_SOURCE:=$(PKG_NAME)_$(PKG_VERSION).orig.tar.bz2|' \
+    -e 's|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=https://deb.debian.org/debian/pool/main/n/ndisc6|' \
+    -e 's/^PKG_MD5SUM:=.*/PKG_HASH:=1f2fb2dc1172770aa5a09d39738a44d8b753cc5e2e25e306ca78682f9fea0b4f/' \
+    ndisc/Makefile
 
 cd ../..
 
