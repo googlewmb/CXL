@@ -109,6 +109,10 @@ git clone -b main --depth 1 \
 https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git \
 passwall-packages
 
+# PassWall Packages bundles SmartDNS, but this project provides the
+# upstream official SmartDNS package directly above. Keep one source.
+rm -rf passwall-packages/smartdns passwall-packages/luci-app-smartdns
+
 # PassWall
 git clone -b main --depth 1 \
 https://github.com/Openwrt-Passwall/openwrt-passwall.git \
