@@ -10,7 +10,7 @@
 # File name: diy-part2.sh
 # Description: OpenWrt DIY script part 2
 #
-# H68K + iStoreOS 24.10
+# CLX S20P / MT7986 AX6000
 #
 # 常规来源优先级：
 #   1. package/myapp
@@ -25,9 +25,9 @@
 # 其他配置保持不变
 #
 
-set -e
+set -eo pipefail
 
-echo "DIY2 - H68K + iStoreOS 24.10"
+echo "DIY2 - CLX S20P / MT7986 AX6000"
 echo "第三方插件 / 依赖 / 来源优先级处理"
 
 ###############################################################################
@@ -54,14 +54,9 @@ rm -rf feeds/packages/net/{xray-core,v2ray-geodata,sing-box,chinadns-ng,dns2sock
 rm -rf feeds/luci/applications/luci-app-passwall
 rm -rf package/passwall-packages package/passwall-luci
 
-# 1.2 拉取 PassWall
-git clone --depth 1 \
-    https://github.com/Openwrt-Passwall/openwrt-passwall-packages \
-    package/passwall-packages
-
-git clone --depth 1 \
-    https://github.com/Openwrt-Passwall/openwrt-passwall \
-    package/passwall-luci
+# 1.2 PassWall is cloned once by DIY1; a second direct tree duplicates packages.
+test -f package/myapp/passwall/luci-app-passwall/Makefile
+test -d package/myapp/passwall-packages
 
 # 1.3 修复 Rust download-ci-llvm 404
 echo
@@ -88,12 +83,12 @@ else
 
 fi
 
-# 1.4 拉取 kenzok8 Go 1.27
+# 1.4 Use one Go feed for all applications (the original final choice).
 rm -rf feeds/packages/lang/golang
 
 git clone \
-    https://github.com/kenzok8/golang \
-    -b 1.27 \
+    https://github.com/sbwml/packages_lang_golang \
+    --depth 1 -b 26.x \
     feeds/packages/lang/golang
 
 # 1.5 更新和安装 feeds
@@ -607,6 +602,55 @@ MYAPP_PACKAGES=""
 
 if [ -d package/myapp ]; then
 
+    mkdir -p tmp
+    DIRECT_PACKAGE_LIST=tmp/s20p-direct-packages.txt
+    python3 - > "$DIRECT_PACKAGE_LIST" <<'PY_DIRECT_PACKAGES'
+from pathlib import Path
+import re
+import sys
+
+def package_names(makefile):
+    text = makefile.read_text(encoding='utf-8', errors='replace')
+    # Ignore source and third-party library Makefiles inside package recipes.
+    if not re.search(r'(?m)^include\s+.*rules\.mk', text):
+        return set()
+    names = set()
+    pkg = re.search(r'(?m)^PKG_NAME\s*:?=\s*([A-Za-z0-9_.+-]+)\s*$', text)
+    pkg = pkg.group(1) if pkg else None
+    if pkg:
+        text = text.replace('$(PKG_NAME)', pkg)
+    names.update(re.findall(r'(?m)^\s*define\s+Package/([A-Za-z0-9_.+@:-]+)\s*$', text))
+    names.update('kmod-' + name for name in re.findall(
+        r'(?m)^\s*define\s+KernelPackage/([A-Za-z0-9_.+@:-]+)\s*$', text))
+    if re.search(r'(?m)^LUCI_TITLE\s*:?=', text):
+        name = pkg or makefile.parent.name
+        if re.fullmatch(r'luci-[A-Za-z0-9_.+-]+', name):
+            names.add(name)
+    return names
+
+owners = {}
+for makefile in Path('package/myapp').rglob('Makefile'):
+    for name in package_names(makefile):
+        owner = str(makefile.resolve())
+        if name in owners and owners[name] != owner:
+            raise SystemExit('Duplicate direct package ' + name + ': ' + owners[name] + ' / ' + owner)
+        owners[name] = owner
+
+# Feed entry names are recipe directory names, which can differ from binary
+# package names (open-app-filter/appfilter, quectel_cm_5G/quectel-cm, etc.).
+# Compare the actual recipes rather than relying on entry basenames.
+for entry in Path('package/feeds').glob('*/*'):
+    makefile = entry / 'Makefile'
+    if not entry.is_symlink() or not makefile.is_file():
+        continue
+    duplicates = set(owners) & package_names(makefile)
+    if duplicates:
+        print('Direct source selected; removed ' + str(entry) + ': ' + ', '.join(sorted(duplicates)), file=sys.stderr)
+        entry.unlink()
+for name in sorted(owners):
+    print(name)
+PY_DIRECT_PACKAGES
+
     while IFS= read -r pkg; do
 
         [ -n "$pkg" ] || continue
@@ -622,15 +666,7 @@ $pkg"
 
         echo "✓ $pkg"
 
-    done < <(
-        find package/myapp \
-            -type f \
-            -name Makefile \
-            -print0 2>/dev/null |
-        xargs -0 -r sed -nE \
-            's/^[[:space:]]*define[[:space:]]+Package\/([A-Za-z0-9_.+@:-]+)[[:space:]]*$/\1/p' |
-        sort -u || true
-    )
+    done < "$DIRECT_PACKAGE_LIST"
 
 else
 
@@ -1218,104 +1254,22 @@ echo "DIY2 核心配置完成"
 echo "========================================"
 
 ###############################################################################
-# 20. OpenAppFilter
+# 20-25. Direct sources were installed by DIY1 before feed source selection.
 ###############################################################################
 
-rm -rf feeds/packages/net/open-app-filter
-
-git clone \
-    https://github.com/destan19/OpenAppFilter \
-    package/OpenAppFilter
-
-###############################################################################
-# 21. Go 26.x + OpenList2
-###############################################################################
-
-echo
-echo "========================================"
-echo "更新 Go 26.x / OpenList2"
-echo "========================================"
-
-rm -rf feeds/packages/lang/golang
-
-git clone \
-    https://github.com/sbwml/packages_lang_golang \
-    -b 26.x \
-    feeds/packages/lang/golang
-
-git clone \
-    https://github.com/sbwml/luci-app-openlist2 \
-    package/openlist
-
-###############################################################################
-# 22. EasyTier
-###############################################################################
-
-git clone \
-    https://github.com/EasyTier/luci-app-easytier \
-    package/luci-app-easytier
-
-###############################################################################
-# 23. Lucky
-###############################################################################
-
-git clone \
-    https://github.com/gdy666/luci-app-lucky \
-    package/lucky
-
-###############################################################################
-# 24. QuickFile Nginx 配置修复
-###############################################################################
-
-echo
-echo "========================================"
-echo "修复 QuickFile Nginx 配置"
-echo "========================================"
-
-cat > feeds/packages/net/nginx-util/files/nginx.config <<'EOF'
-
+if [ -d feeds/packages/net/nginx-util/files ]; then
+    cat > feeds/packages/net/nginx-util/files/nginx.config <<'EOF'
 config main global
-	option uci_enable 'true'
+    option uci_enable 'true'
 
 config server '_lan'
-	option server_name '_lan'
-	list listen '80 default_server'
-	list listen '[::]:80 default_server'
-	list include 'conf.d/*.locations'
-	option access_log 'off; # logd openwrt'
+    option server_name '_lan'
+    list listen '80 default_server'
+    list listen '[::]:80 default_server'
+    list include 'conf.d/*.locations'
+    option access_log 'off; # logd openwrt'
 EOF
-
-git clone \
-    https://github.com/sbwml/luci-app-quickfile \
-    package/quickfile
-
-###############################################################################
-# 25. LuCI 主题
-###############################################################################
-
-echo
-echo "========================================"
-echo "拉取 LuCI 主题"
-echo "========================================"
-
-# Fluent
-git clone --depth=1 \
-    https://github.com/LazuliKao/luci-theme-fluent \
-    /tmp/luci-theme-fluent
-
-cp -a /tmp/luci-theme-fluent/package/* package/
-
-# Shadcn
-git clone \
-    https://github.com/eamonxg/luci-theme-shadcn \
-    package/luci-theme-shadcn
-
-# Argon
-rm -rf feeds/luci/themes/luci-theme-argon
-
-git clone \
-    https://github.com/jerrykuku/luci-theme-argon \
-    package/luci-theme-argon
+fi
 
 ###############################################################################
 # 26. OpenClash Meta 内核
@@ -1326,24 +1280,20 @@ echo "========================================"
 echo "添加 OpenClash Meta 内核"
 echo "========================================"
 
-curl -sL \
-    -m 30 \
-    --retry 2 \
+OPENCLASH_ROOT=package/myapp/openclash/luci-app-openclash/root
+test -f package/myapp/openclash/luci-app-openclash/Makefile
+mkdir -p tmp
+CLASH_STAGE=$(mktemp -d "$TOPDIR/tmp/s20p-clash.XXXXXX")
+trap 'rm -rf "$CLASH_STAGE"' EXIT
+curl -fSL --connect-timeout 20 --max-time 180 --retry 3 \
     https://raw.githubusercontent.com/vernesong/OpenClash/core/master/meta/clash-linux-arm64.tar.gz \
-    -o /tmp/clash.tar.gz
+    -o "$CLASH_STAGE/clash.tar.gz"
 
-tar zxvf /tmp/clash.tar.gz -C /tmp >/dev/null 2>&1
-
-chmod +x /tmp/clash >/dev/null 2>&1
-
-mkdir -p \
-    feeds/luci/applications/luci-app-openclash/root/etc/openclash/core
-
-mv /tmp/clash \
-    feeds/luci/applications/luci-app-openclash/root/etc/openclash/core/clash_meta \
-    >/dev/null 2>&1
-
-rm -rf /tmp/clash.tar.gz >/dev/null 2>&1
+tar -xzf "$CLASH_STAGE/clash.tar.gz" -C "$CLASH_STAGE"
+test -s "$CLASH_STAGE/clash"
+install -Dm0755 "$CLASH_STAGE/clash" "$OPENCLASH_ROOT/etc/openclash/core/clash_meta"
+rm -rf "$CLASH_STAGE"
+trap - EXIT
 
 ###############################################################################
 # 27. 删除 DDNS 示例配置

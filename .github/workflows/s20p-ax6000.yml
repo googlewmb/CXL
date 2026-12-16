@@ -1,10 +1,13 @@
 # Pinned and auditable S20P build. Updated 2026-12-16.
-name: S20P AX6000 high-power updated build
+name: S20P AX6000 complete project build
 'on':
   workflow_dispatch: {}
   push:
     paths:
     - .github/workflows/s20p-ax6000.yml
+    - padavanonly-24.10/**
+    - firmware/**
+    - scripts/s20p-*
 permissions:
   contents: read
 concurrency:
@@ -29,14 +32,32 @@ jobs:
       run: |
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
         sudo apt-get update
-        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-pip python3-setuptools rsync unzip zlib1g-dev file wget curl quilt patch swig libelf-dev libfuse-dev python3-netifaces libpython3-dev zstd mkisofs dos2unix
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-pip python3-setuptools rsync unzip zlib1g-dev file wget curl quilt patch swig libelf-dev libfuse-dev python3-netifaces libpython3-dev zstd mkisofs dos2unix device-tree-compiler
         sudo mkdir -p /workdir
         sudo chown "$USER:$(id -gn)" /workdir
         mkdir -p "$GITHUB_WORKSPACE/build-logs" "$GITHUB_WORKSPACE/firmware-output"
         df -h
     - name: Clone pinned S20P source and merge OpenWrt 24.10 fixes
       run: |
-        git clone --filter=blob:none --no-checkout https://github.com/SmartRouterZone/CLX-S20P.git /workdir/openwrt
+        set -euo pipefail
+        mkdir -p "$GITHUB_WORKSPACE/build-logs"
+        exec > >(tee "$GITHUB_WORKSPACE/build-logs/source-merge.log") 2>&1
+        collect_merge_diagnostics() {
+          result=$?
+          trap - EXIT
+          if test -d /workdir/openwrt/.git; then
+            git -C /workdir/openwrt status --porcelain=v1 > "$GITHUB_WORKSPACE/build-logs/source-status.txt" || true
+            git -C /workdir/openwrt diff --name-only --diff-filter=U > "$GITHUB_WORKSPACE/build-logs/unresolved-conflicts.txt" || true
+            if test -f /workdir/openwrt/upstream-merge-resolutions.json; then
+              cp /workdir/openwrt/upstream-merge-resolutions.json "$GITHUB_WORKSPACE/build-logs/"
+            fi
+          fi
+          exit "$result"
+        }
+        trap collect_merge_diagnostics EXIT
+        # Both histories must contain complete blobs. A partial clone incorrectly
+        # asks the device fork's promisor remote for blobs fetched from OpenWrt.
+        git clone --no-checkout --no-tags --single-branch --branch 24.10-mtk-k6.6 --config core.autocrlf=false https://github.com/SmartRouterZone/CLX-S20P.git /workdir/openwrt
         cd /workdir/openwrt
         git checkout --detach "$CLX_COMMIT"
         git config user.name 'github-actions[bot]'
@@ -77,6 +98,17 @@ jobs:
                 return None
             oid = tree.split()[2].decode()
             return git("cat-file", "blob", oid).stdout
+
+        def conflict_blob(stage, path):
+            # Git can keep the device fork's destination name when the upstream
+            # patch was renamed. The conflict index records both actual blobs.
+            entries = git("ls-files", "--unmerged", "-z", "--", path).stdout.split(b"\0")
+            for entry in filter(None, entries):
+                metadata, _ = entry.split(b"\t", 1)
+                _, oid, entry_stage = metadata.split()
+                if entry_stage == str(stage).encode():
+                    return git("cat-file", "blob", oid.decode()).stdout
+            return None
 
         def patch_signature(data):
             """Keep target filenames and every +/- code line; ignore hunk offsets/context."""
@@ -140,8 +172,8 @@ jobs:
             unknown = []
             for raw_path in filter(None, conflicts):
                 path = raw_path.decode()
-                ours = blob(SOURCE_COMMIT, path)
-                theirs = blob(UPSTREAM_COMMIT, path)
+                ours = conflict_blob(2, path)
+                theirs = conflict_blob(3, path)
                 policy = MANIFEST.get(path)
                 if policy:
                     if digest(ours) != policy["ours"] or digest(theirs) != policy["theirs"]:
@@ -150,11 +182,13 @@ jobs:
                     action = policy["action"]
                     data = ours if action == "ours" else theirs
                     if action == "ca-provides":
-                        old = b"  PROVIDES:=ca-certs\n"
+                        old = (b"  TITLE:=System CA certificates as a bundle\n"
+                               b"  PKGARCH:=all\n  PROVIDES:=ca-certs\n")
                         if data.count(old) != 1:
-                            unknown.append(path + ": expected ca-certs declaration not found")
+                            unknown.append(path + ": expected ca-bundle declaration not found")
                             continue
-                        data = data.replace(old, b"  PROVIDES:=ca-certs ca-certificates-any\n")
+                        data = data.replace(old, old.replace(b"PROVIDES:=ca-certs\n",
+                                                            b"PROVIDES:=ca-certs ca-certificates-any\n"))
                     reason = policy["reason"]
                 elif path.endswith(".patch") and ours is not None and theirs is not None:
                     sig = patch_signature(ours)
@@ -177,7 +211,7 @@ jobs:
                 if blob(SOURCE_COMMIT, path) is not None:
                     raise RuntimeError("Unexpected stock mt76 content in device fork")
                 if Path(path).exists():
-                    git("rm", "--", path)
+                    git("rm", "-f", "--", path)
             Path("upstream-merge-resolutions.json").write_text(json.dumps({
                 "source": SOURCE_COMMIT, "upstream": UPSTREAM_COMMIT,
                 "resolved": report, "unknown": unknown}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -221,7 +255,7 @@ jobs:
         bash "$GITHUB_WORKSPACE/padavanonly-24.10/CLX-S20P/diy-part1.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/diy-part1.log"
         ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
         bash "$GITHUB_WORKSPACE/padavanonly-24.10/CLX-S20P/diy-part2.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/diy-part2.log"
-        ./scripts/feeds install -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
+        # DIY2 installs feeds and validates the final package source choices.
     - name: Install verified high-power EEPROM and preserve device MAC addresses
       run: |
         cd /workdir/openwrt
@@ -324,7 +358,13 @@ jobs:
         '''
         destination = Path('files/usr/share/s20p')
         destination.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(template, destination / name)
+        # The driver consumes one 4 KiB calibration window. Keep the full input
+        # checksum above, but exclude unrelated donor metadata near the 2 MiB tail.
+        calibration = data[:4096]
+        calibration_hash = hashlib.sha256(calibration).hexdigest()
+        (destination / name).write_bytes(calibration)
+        helper = helper.replace('local expected=' + expected, 'local expected=' + calibration_hash)
+        helper = helper.replace('-eq 2097152', '-eq 4096')
         helper_path = Path('files/lib/functions/s20p-caldata.sh')
         helper_path.parent.mkdir(parents=True, exist_ok=True)
         helper_path.write_text(helper, newline='\n')
@@ -332,6 +372,7 @@ jobs:
         Path('.config').write_text(cfg, newline='\n')
         print('Installed checked S20P EEPROM template, BIN mode, original MAC preservation and stock fallback')
         PY_S20P_EEPROM
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-test-eeprom.py" --source /workdir/openwrt 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/eeprom-tests.log"
     - name: Apply LAN and theme defaults; verify target and package versions
       run: |
         cd /workdir/openwrt
@@ -346,7 +387,9 @@ jobs:
         exit 0
         THEME
         chmod +x files/etc/uci-defaults/99-set-default-theme
+        cp .config "$GITHUB_WORKSPACE/build-logs/requested.config"
         make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-config-report.py" --requested "$GITHUB_WORKSPACE/build-logs/requested.config" --resolved .config --package-info tmp/.packageinfo --output "$GITHUB_WORKSPACE/build-logs/requested-config-report.json"
         grep -q '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_clx_s20p=y$' .config
         grep -q '^CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y$' .config
         grep -q '^CONFIG_MTK_MT_WIFI_MT7986_20260601=y$' .config
@@ -529,6 +572,10 @@ jobs:
           exit 1
         fi
         printf 'Kernel %s: full patch stack refreshed and clean strict application passed.\n' "$kernel_version" | tee "$log_dir/result.txt"
+    - name: Integrate and validate project DTS and board patch
+      run: |
+        cd /workdir/openwrt
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-hardware.py" --project "$GITHUB_WORKSPACE" --source /workdir/openwrt --output "$GITHUB_WORKSPACE/build-logs/hardware" --usb-gpio 24 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/hardware.log"
     - name: Download build sources
       run: |
         cd /workdir/openwrt
@@ -548,10 +595,12 @@ jobs:
         cp .config "$GITHUB_WORKSPACE/firmware-output/resolved.config"
         cp "$GITHUB_WORKSPACE/build-logs/source-commit.txt" "$GITHUB_WORKSPACE/firmware-output/"
         cp "$GITHUB_WORKSPACE/build-logs/kernel-refresh/result.txt" "$GITHUB_WORKSPACE/firmware-output/kernel-validation.txt"
+        cp -a "$GITHUB_WORKSPACE/build-logs/hardware" "$GITHUB_WORKSPACE/firmware-output/hardware-inputs"
+        cp "$GITHUB_WORKSPACE/build-logs/requested-config-report.json" "$GITHUB_WORKSPACE/firmware-output/"
         cd "$GITHUB_WORKSPACE/firmware-output"
         printf 'S20P AX6000 high-power EEPROM; Linux 6.6.165; driver 7.6.7.3; LAN 192.168.6.1.\n' > README.txt
         printf 'Firmware built successfully. Hardware boot/radio/offload testing remains necessary.\n' >> README.txt
-        sha256sum * > SHA256SUMS
+        find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
         cat README.txt >> "$GITHUB_STEP_SUMMARY"
     - name: Upload verified firmware
       uses: actions/upload-artifact@v4
