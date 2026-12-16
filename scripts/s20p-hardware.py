@@ -227,11 +227,29 @@ def main():
     parser.add_argument('--source', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--usb-gpio', choices=[17, 24], default=24, type=int)
+    parser.add_argument('--verify-final', action='store_true',
+                        help='Read and validate the actual image DTB after firmware compilation; do not edit inputs')
     args = parser.parse_args()
     project, source, output = args.project.resolve(), args.source.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     for tool in ['dtc', 'fdtget', 'git']:
         require(shutil.which(tool), f'Required command unavailable: {tool}')
+    if args.verify_final:
+        candidates = sorted(p for p in source.glob('build_dir/target-*/linux-mediatek_filogic/image-mt7986a-clx-s20p.dtb')
+                            if p.is_file())
+        require(len(candidates) == 1, f'Expected one final S20P image DTB, found {candidates}')
+        final = candidates[0]
+        tree = Fdt(final)
+        topology = board(tree)
+        validate(topology, args.usb_gpio, 'Final firmware image DTB')
+        record = {'status': 'passed', 'dtb': str(final.relative_to(source)),
+                  'dtb_sha256': sha(final), 'usb_gpio_selected': args.usb_gpio,
+                  'compiled_image_topology': topology,
+                  'scope': 'Validates the DTB used by OpenWrt image generation; physical hardware tests remain required.'}
+        (output / 'final-image-dtb.json').write_text(json.dumps(record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        shutil.copyfile(final, output / 'final-image-mt7986a-clx-s20p.dtb')
+        print(f'Final image DTB topology validated; USB VBUS GPIO{args.usb_gpio}; SHA256={sha(final)}')
+        return
     user_dts = project / 'padavanonly-24.10/clx_s20p_device_tree.dts'
     source_dts = source / 'target/linux/mediatek/dts-ext/mt7986a-clx-s20p.dts'
     require(user_dts.is_file() and source_dts.is_file(), 'Missing supplied or current S20P DTS')

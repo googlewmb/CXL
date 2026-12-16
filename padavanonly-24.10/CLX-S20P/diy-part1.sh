@@ -236,12 +236,20 @@ rm -rf "$FLUENT_TMP"
 # Import only these packages; the repository also contains unrelated ROOTer trees.
 MODEM_TMP=.siriling-modem-src
 git clone --depth 1 -b main https://github.com/Siriling/5G-Modem-Support.git "$MODEM_TMP"
-for pkg in luci-app-modem quectel_MHI quectel_cm_5G; do
+for pkg in luci-app-modem quectel_MHI quectel_cm_5G ndisc; do
     test -f "$MODEM_TMP/$pkg/Makefile"
     [ ! -e "$pkg" ] || { echo "Duplicate modem source: $pkg" >&2; exit 1; }
     mv "$MODEM_TMP/$pkg" "$pkg"
 done
 rm -rf "$MODEM_TMP"
+# The modem author's ndisc recipe still points at a removed 1.0.2 archive.
+# Keep its ndisc6/rdisc6 packages, using the checked Debian upstream archive.
+sed -i \
+    -e 's/^PKG_VERSION:=.*/PKG_VERSION:=1.0.8/' \
+    -e 's|^PKG_SOURCE:=.*|PKG_SOURCE:=$(PKG_NAME)_$(PKG_VERSION).orig.tar.bz2|' \
+    -e 's|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=https://deb.debian.org/debian/pool/main/n/ndisc6|' \
+    -e 's/^PKG_MD5SUM:=.*/PKG_HASH:=1f2fb2dc1172770aa5a09d39738a44d8b753cc5e2e25e306ca78682f9fea0b4f/' \
+    ndisc/Makefile
 
 cd ../..
 

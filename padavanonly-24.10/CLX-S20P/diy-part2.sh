@@ -607,6 +607,7 @@ if [ -d package/myapp ]; then
     python3 - > "$DIRECT_PACKAGE_LIST" <<'PY_DIRECT_PACKAGES'
 from pathlib import Path
 import re
+import shutil
 import sys
 
 def package_names(makefile):
@@ -629,12 +630,27 @@ def package_names(makefile):
     return names
 
 owners = {}
-for makefile in Path('package/myapp').rglob('Makefile'):
-    for name in package_names(makefile):
+# Individual upstream recipes are explicitly preferred to recipes bundled in
+# PassWall's dependency collection, then to all feed copies. Process every
+# conflict before removing any source so the complete choice is visible.
+recipes = sorted(Path('package/myapp').rglob('Makefile'),
+                 key=lambda p: (p.parts[2] == 'passwall-packages', str(p)))
+discard = []
+for makefile in recipes:
+    names = package_names(makefile)
+    conflicts = {name: owners[name] for name in names if name in owners}
+    if conflicts:
+        if makefile.parts[2] != 'passwall-packages':
+            raise SystemExit('Duplicate individual upstream recipes: ' + str(makefile) + ': ' + str(conflicts))
+        print('Source priority: individual upstream > PassWall collection; excluded ' +
+              str(makefile.parent) + '; retained ' + str(conflicts), file=sys.stderr)
+        discard.append(makefile.parent)
+        continue
+    for name in names:
         owner = str(makefile.resolve())
-        if name in owners and owners[name] != owner:
-            raise SystemExit('Duplicate direct package ' + name + ': ' + owners[name] + ' / ' + owner)
         owners[name] = owner
+for directory in discard:
+    shutil.rmtree(directory)
 
 # Feed entry names are recipe directory names, which can differ from binary
 # package names (open-app-filter/appfilter, quectel_cm_5G/quectel-cm, etc.).
