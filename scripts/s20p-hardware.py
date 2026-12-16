@@ -194,6 +194,25 @@ def compile_tree(dts, output, kernel=None):
     return Fdt(output)
 
 
+def shell_board_case(text, selector, label):
+    """Read one board case arm, including its nested cases."""
+    lines = text.splitlines()
+    pattern = re.compile(r'^\s*' + re.escape(selector) + r'\s*(?:\)|\|)')
+    starts = [idx for idx, line in enumerate(lines) if pattern.match(line)]
+    require(len(starts) == 1, f'{label}: expected one {selector} board case, found {len(starts)}')
+    start = starts[0]
+    close = next((idx for idx in range(start, len(lines)) if lines[idx].rstrip().endswith(')')), None)
+    require(close is not None, f'{label}: unterminated {selector} case selector')
+    first = next((idx for idx in range(close + 1, len(lines))
+                  if lines[idx].strip() and not lines[idx].lstrip().startswith('#')), None)
+    require(first is not None, f'{label}: empty {selector} case body')
+    indent = re.match(r'^[ \t]*', lines[first]).group()
+    end = next((idx for idx in range(first, len(lines))
+                if re.fullmatch(re.escape(indent) + r';;\s*', lines[idx])), None)
+    require(end is not None, f'{label}: unterminated {selector} case body')
+    return '\n'.join(lines[close + 1:end])
+
+
 def legacy_patch_report(project, source, output, integrated):
     patch = project / 'padavanonly-24.10/CLX-S20P/fix.patch'
     check = command(['git', 'apply', '--check', patch], cwd=source, check=False)
@@ -202,10 +221,17 @@ def legacy_patch_report(project, source, output, integrated):
     preinit = (source / 'target/linux/mediatek/filogic/base-files/lib/preinit/90_extract_caldata').read_text()
     env = (source / 'package/boot/uboot-envtools/files/mediatek_filogic').read_text()
     network = (source / 'target/linux/mediatek/filogic/base-files/etc/board.d/02_network').read_text()
-    require('clx,s20p' in env and 'ubootenv_add_mmc_default' in env, 'Missing native S20P eMMC U-Boot environment support')
-    require('clx,s20p)' in network and 'lan1 lan2 lan3 lan4 lan5 lan6' in network, 'Missing native S20P network setup')
-    require('clx,s20p*)' in preinit and 'MT7986_iPAiLNA_EEPROM_AX6000.bin' in preinit, 'Missing native S20P calibration dispatch')
-    require('s20p_prepare_caldata' in preinit or 'caldata_extract_mmc "factory" 0x0 0x1000' in preinit, 'Missing factory calibration handling')
+    env_case = shell_board_case(env, 'clx,s20p', 'U-Boot environment')
+    network_case = shell_board_case(network, 'clx,s20p', 'Network interfaces')
+    caldata_case = shell_board_case(preinit, 'clx,s20p*', 'Calibration extraction')
+    require('ubootenv_add_mmc_default' in env_case and 'export_fitblk_bootdev' in env_case,
+            'Missing native S20P FIT/eMMC U-Boot environment support')
+    require(re.search(r'ucidef_set_interfaces_lan_wan\s+"lan1 lan2 lan3 lan4 lan5 lan6"\s+"?eth1"?(?:\s|$)', network_case),
+            'S20P case must configure all six LAN ports and GMAC1 WAN')
+    require('FIRMWARE=MT7986_iPAiLNA_EEPROM_AX6000.bin' in caldata_case,
+            'Missing native S20P calibration dispatch')
+    require('s20p_prepare_caldata' in caldata_case,
+            'S20P case must call the MAC-preserving calibration helper')
     helper = source / 'files/lib/functions/s20p-caldata.sh'
     require(helper.is_file(), 'Install the MAC-preserving S20P EEPROM helper before hardware integration')
     helper_text = helper.read_text()
@@ -277,7 +303,9 @@ def main():
     report = {'status': 'passed', 'tools': {t: command([t, '--version'], check=False).stdout.strip() for t in ['dtc', 'fdtget']},
               'prepared_kernel': str(kernel.relative_to(source)), 'input_dts_sha256': sha(user_dts),
               'integrated_dts_sha256': sha(source_dts), 'usb_gpio_selected': args.usb_gpio,
-              'usb_gpio_authority': 'User confirmed supplied DTS was exported from this device running working firmware; GPIO24 comes from that DTS.',
+              'usb_gpio_authority': (f'Project-supplied DTS specifies GPIO{user["usb_vbus_gpio"][0]}; '
+                                     f'current source specifies GPIO{before["usb_vbus_gpio"][0]}. '
+                                     f'Build selects GPIO{args.usb_gpio}; physical USB power operation has not been verified.'),
               'prepared_dts_copies_synchronized': synchronized, 'supplied': user, 'upstream_before': before,
               'integrated': integrated, 'retained_hnat': hnat_values, 'legacy_fix_patch': patch_report,
               'binding_differences_retained': [

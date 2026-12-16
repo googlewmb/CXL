@@ -11,6 +11,9 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', required=True)
+    parser.add_argument('--shell', default='/bin/sh',
+                        help='POSIX shell used to exercise the generated helper')
+    parser.add_argument('--busybox', help='Optional BusyBox binary (runs its sh applet)')
     args = parser.parse_args()
     source = Path(args.source)
     name = 'MT7986_iPAiLNA_EEPROM_AX6000.bin'
@@ -24,6 +27,8 @@ def main():
         ('preserve-device-identity', bytes(factory), template, 'high-power'),
         ('corrupt-template-falls-back', bytes(factory), bytes([template[0] ^ 1]) + template[1:], 'stock'),
         ('multicast-mac-falls-back', bytes(factory[:4]) + b'\x01' + bytes(factory[5:]), template, 'stock'),
+        ('invalid-wan-mac-falls-back', bytes(factory[:36]) + bytes(6) + bytes(factory[42:]), template, 'stock'),
+        ('invalid-lan-mac-falls-back', bytes(factory[:42]) + bytes([255]) * 6 + bytes(factory[48:]), template, 'stock'),
         ('short-factory-refused', bytes(factory[:100]), template, None),
         ('wrong-chip-refused', b'\x00\x00' + bytes(factory[2:]), template, None),
     ]
@@ -35,15 +40,17 @@ def main():
             factory_path = root / 'factory.bin'
             factory_path.write_bytes(original)
             before = hashlib.sha256(original).hexdigest()
-            factory_path.chmod(0o444)
-            isolated = helper.replace('/usr/share/s20p/' + name, str(tpl_path))
-            isolated = isolated.replace('/lib/firmware', str(root / 'firmware'))
-            isolated = isolated.replace('/tmp/s20p-eeprom-status', str(root / 'status'))
+            if os.name != 'nt':
+                factory_path.chmod(0o444)
+            isolated = helper.replace('/usr/share/s20p/' + name, tpl_path.as_posix())
+            isolated = isolated.replace('/lib/firmware', (root / 'firmware').as_posix())
+            isolated = isolated.replace('/tmp/s20p-eeprom-status', (root / 'status').as_posix())
             script = root / 'helper.sh'
             script.write_text(isolated)
             command = 'find_mmc_part() { printf "%s\\n" ' + shlex.quote(str(factory_path)) + '; }; '
             command += 'FIRMWARE=' + shlex.quote(name) + '; . ' + shlex.quote(str(script)) + '; s20p_prepare_caldata'
-            run = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True)
+            shell = [str(Path(args.busybox).resolve()), 'sh'] if args.busybox else [args.shell]
+            run = subprocess.run(shell + ['-c', command], capture_output=True, text=True)
             assert hashlib.sha256(factory_path.read_bytes()).hexdigest() == before, (label, 'factory changed')
             result = root / 'firmware' / name
             if expected_mode is None:

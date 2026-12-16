@@ -1,298 +1,296 @@
-#
-# Copyright (c) 2019-2020 P3TERX <https://p3terx.com>
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-# https://github.com/P3TERX/Actions-OpenWrt
-# Description: Build OpenWrt using GitHub Actions
-#
-###############手动修改##############
+# Complete CLX S20P project build; publish only checked firmware images.
 name: padavanonly-24.10_CLX-S20P
-
 on:
   repository_dispatch:
   workflow_dispatch:
     inputs:
       LAN_IP:
-        description: 'Set LAN IP Address'
+        description: 'LAN IPv4 address'
+        type: string
         required: true
         default: '192.168.6.1'
       Default_Theme:
-        description: 'Manually Set Default Theme'
+        description: 'Installed LuCI theme name'
+        type: string
         required: true
         default: 'fluent'
       EEPROM:
-        description: 'Use xdr6078 eeprom'
+        description: 'Use checked project EEPROM (required for the complete project build)'
+        type: boolean
         required: true
         default: true
-        type: boolean
       ssh:
-        description: 'SSH connection to Actions'
+        description: 'Open an SSH debugging session before compilation'
+        type: boolean
         required: false
-        default: 'false'
-#  schedule:
-#    - cron: 0 16 * * *
-
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: padavanonly-24.10_CLX-S20P-${{ github.ref }}
+  cancel-in-progress: false
 env:
-  ###############手动修改##############
-  ##手动设置上传时候的打包名称和tag名称UPLOAD_TAG_NAME
   OPENWRT_NAME: padavanonly-24.10
   UPLOAD_TAG_NAME: supergateway_s20p
-  REPO_URL: https://github.com/SmartRouterZone/CLX-S20P
+  REPO_URL: https://github.com/SmartRouterZone/CLX-S20P.git
   REPO_BRANCH: 24.10-mtk-k6.6
+  SOURCE_COMMIT: ccd815d5cbc58d97a74e6bf479ede093423798a1
   FEEDS_CONF: padavanonly-24.10/CLX-S20P/feeds.conf.default
   CONFIG_FILE: padavanonly-24.10/CLX-S20P/config.buildinfo
   DIY_P1_SH: padavanonly-24.10/CLX-S20P/diy-part1.sh
   DIY_P2_SH: padavanonly-24.10/CLX-S20P/diy-part2.sh
-  SSH_ACTIONS: false
-  UPLOAD_FIRMWARE: true
-  UPLOAD_RELEASE: true
+  TOPDIR: /workdir/openwrt
+  UPLOAD_RELEASE: 'true'
   TZ: Asia/Shanghai
-
 jobs:
   build:
     runs-on: ubuntu-24.04
-
+    timeout-minutes: 360
     permissions:
       contents: write
-
+    defaults:
+      run:
+        shell: bash
     steps:
-    - name: 检查项目分支
-      uses: actions/checkout@main
-
-    - name: 初始化编译环境
+    - name: Checkout project inputs
+      uses: actions/checkout@v4
+    - name: Validate build inputs
+      env:
+        REQUESTED_LAN_IP: ${{ github.event.inputs.LAN_IP || '192.168.6.1' }}
+        REQUESTED_THEME: ${{ github.event.inputs.Default_Theme || 'fluent' }}
+        REQUESTED_EEPROM: ${{ github.event.inputs.EEPROM || 'true' }}
+      run: |
+        set -euo pipefail
+        mkdir -p build-logs firmware-output release-output
+        python3 - <<'PY'
+        import ipaddress
+        import os
+        from pathlib import Path
+        import re
+        ip = ipaddress.IPv4Address(os.environ['REQUESTED_LAN_IP'])
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback or str(ip).endswith(('.0', '.255')):
+            raise SystemExit('LAN_IP must be a usable unicast host address on the default /24 LAN')
+        theme = os.environ['REQUESTED_THEME']
+        if not re.fullmatch(r'[a-zA-Z0-9_-]+', theme):
+            raise SystemExit('Default_Theme contains invalid characters')
+        if os.environ['REQUESTED_EEPROM'] != 'true':
+            raise SystemExit('This workflow uses every project input. Set EEPROM=true to include the supplied BIN.')
+        with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as out:
+            out.write(f'LAN_IP={ip}\nTHEME_NAME={theme}\n')
+        Path('build-logs/build-inputs.txt').write_text(f'LAN={ip}\nTheme={theme}\nProject EEPROM=true\n', encoding='utf-8')
+        PY
+        sha256sum "$CONFIG_FILE" "$FEEDS_CONF" "$DIY_P1_SH" "$DIY_P2_SH" \
+          padavanonly-24.10/CLX-S20P/fix.patch padavanonly-24.10/clx_s20p_device_tree.dts \
+          firmware/MT7986_iPAiLNA_EEPROM_AX6000.bin > build-logs/project-inputs.sha256
+        bash -n "$DIY_P1_SH"
+        bash -n "$DIY_P2_SH"
+        python3 -m py_compile scripts/s20p-*.py
+    - name: Prepare Linux build environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-        sudo -E apt-get -yqq update
-        sudo -E apt-get -yqq install curl dos2unix python3-netifaces libfuse-dev
-        sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
-        sudo -E apt-get -yqq autoremove --purge
-        sudo -E apt-get -yqq clean
-        sudo timedatectl set-timezone "$TZ"
+        set -euo pipefail
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+        sudo apt-get update
+        sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib \
+          g++-multilib gettext git libncurses-dev libssl-dev python3 python3-pip \
+          python3-setuptools rsync unzip zlib1g-dev file wget curl quilt patch swig \
+          libelf-dev libfuse-dev python3-netifaces libpython3-dev zstd mkisofs \
+          dos2unix device-tree-compiler bsdextrautils
         sudo mkdir -p /workdir
-        sudo chown $USER:$GROUPS /workdir
-
-    - name: 清理磁盘空间(Ubuntu)
-      uses: jlumbroso/free-disk-space@main
-      with:
-        # this might remove tools that are actually needed,
-        # when set to "true" but frees about 6 GB
-        tool-cache: true
-        
-        # all of these default to true, but feel free to set to
-        # "false" if necessary for your workflow
-        android: false
-        dotnet: false
-        haskell: false
-        large-packages: false
-        swap-storage: false
-
-    - name: 下载固件源码
-      working-directory: /workdir
+        sudo chown "$USER:$(id -gn)" /workdir
+        df -hT
+    - name: Clone pinned S20P firmware source
       run: |
-        df -hT $PWD
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
-        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
-
-    - name: 加载feeds.conf.default & DIY_P1_SH
+        set -euo pipefail
+        git -c core.autocrlf=false clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$TOPDIR"
+        cd "$TOPDIR"
+        git fetch --depth 1 origin "$SOURCE_COMMIT"
+        git checkout --detach "$SOURCE_COMMIT"
+        test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+        {
+          printf 'Project: %s\nSource repository: %s\nSource branch: %s\n' "$GITHUB_SHA" "$REPO_URL" "$REPO_BRANCH"
+          git log -1 --format=fuller
+          cat include/kernel-6.6
+        } | tee "$GITHUB_WORKSPACE/build-logs/source-commit.txt"
+    - name: Load project config and feeds, run DIY1 and DIY2
       run: |
-        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
-        chmod +x $DIY_P1_SH
-        cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P1_SH
-
-    
-    - name: 更新feeds & 检查S20P适配 & DIY_P2_SH & 安装feeds
+        set -euo pipefail
+        cd "$TOPDIR"
+        cp "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
+        cp "$GITHUB_WORKSPACE/$FEEDS_CONF" feeds.conf.default
+        printf '\nCONFIG_PACKAGE_kmod-nf-flow-netlink=y\nCONFIG_PACKAGE_grc=y\n' >> .config
+        bash "$GITHUB_WORKSPACE/$DIY_P1_SH" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/diy-part1.log"
+        ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
+        bash "$GITHUB_WORKSPACE/$DIY_P2_SH" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/diy-part2.log"
+        cp feeds.conf.default "$GITHUB_WORKSPACE/build-logs/resolved-feeds.conf"
+        find feeds package/myapp -name .git -print0 | while IFS= read -r -d '' repo; do
+          printf '%s ' "${repo%/.git}"
+          git -C "${repo%/.git}" rev-parse HEAD
+        done > "$GITHUB_WORKSPACE/build-logs/package-source-commits.txt"
+    - name: Install project EEPROM and test factory identity preservation
       run: |
-        set -e
-
-        chmod +x "$DIY_P2_SH"
-        cd openwrt
-
-        echo "========================================"
-        echo "更新官方及第三方 feeds"
-        echo "========================================"
-
-        ./scripts/feeds update -a
-
-        echo "========================================"
-        echo "检查 CLX S20P 设备适配"
-        echo "========================================"
-
-        DTS="target/linux/mediatek/dts-ext/mt7986a-clx-s20p.dts"
-        UBOOT="package/boot/uboot-envtools/files/mediatek_filogic"
-        NETWORK="target/linux/mediatek/filogic/base-files/etc/board.d/02_network"
-        CALDATA="target/linux/mediatek/filogic/base-files/lib/preinit/90_extract_caldata"
-
-        # 检查 S20P DTS
-        test -f "$DTS"
-        grep -q 'compatible = "clx,s20p"' "$DTS"
-
-        # 检查 U-Boot 环境配置
-        grep -q 'clx,s20p' "$UBOOT"
-
-        # 检查六个 LAN 口及 WAN 配置
-        grep -q 'clx,s20p)' "$NETWORK"
-        grep -q 'lan1 lan2 lan3 lan4 lan5 lan6' "$NETWORK"
-
-        # 检查 S20P EEPROM 提取逻辑
-        grep -q 'clx,s20p\*' "$CALDATA"
-        grep -q 'MT7986_iPAiLNA_EEPROM_AX6000.bin' "$CALDATA"
-
-        echo "CLX S20P 设备适配检查通过"
-
-        echo "========================================"
-        echo "执行 DIY_P2_SH"
-        echo "========================================"
-
-        "$GITHUB_WORKSPACE/$DIY_P2_SH"
-
-        echo "========================================"
-        echo "安装 feeds"
-        echo "========================================"
-
-        ./scripts/feeds install -a
-
-        echo "S20P feeds 和 DIY2 处理完成"
-
-
-    - name: 加载config
+        set -euo pipefail
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-install-eeprom.py" \
+          --source "$TOPDIR" --eeprom "$GITHUB_WORKSPACE/firmware/MT7986_iPAiLNA_EEPROM_AX6000.bin" \
+          2>&1 | tee "$GITHUB_WORKSPACE/build-logs/eeprom-install.log"
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-test-eeprom.py" --source "$TOPDIR" \
+          2>&1 | tee "$GITHUB_WORKSPACE/build-logs/eeprom-tests.log"
+        cp "$TOPDIR/files/usr/share/s20p/eeprom-input.json" "$GITHUB_WORKSPACE/build-logs/"
+    - name: Set LAN and theme, resolve and audit all requested packages
       run: |
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
-
-    - name: 设置LAN IP地址（路由器登录地址）
+        set -euo pipefail
+        cd "$TOPDIR"
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+        import re
+        ip, theme = os.environ['LAN_IP'], os.environ['THEME_NAME']
+        generator = Path('package/base-files/files/bin/config_generate')
+        text, count = re.subn(r'192\.168\.[0-9]+\.[0-9]+', ip, generator.read_text(encoding='utf-8'))
+        if not count:
+            raise SystemExit('LAN default no longer matches config_generate; review source before building')
+        generator.write_text(text, encoding='utf-8', newline='\n')
+        for flash in Path('feeds/luci/modules/luci-mod-system').rglob('flash.js'):
+            flash.write_text(re.sub(r'192\.168\.[0-9]+\.[0-9]+', ip, flash.read_text(encoding='utf-8')), encoding='utf-8', newline='\n')
+        directory = Path('files/etc/uci-defaults')
+        directory.mkdir(parents=True, exist_ok=True)
+        script = directory / '99-set-default-theme'
+        script.write_text('#!/bin/sh\n'
+                          f'if [ -d /www/luci-static/{theme} ]; then\n'
+                          f'  uci set luci.main.mediaurlbase=/luci-static/{theme}\n'
+                          '  uci commit luci\nfi\nexit 0\n', encoding='utf-8', newline='\n')
+        script.chmod(0o755)
+        PY
+        cp .config "$GITHUB_WORKSPACE/build-logs/requested.config"
+        make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-config-report.py" \
+          --requested "$GITHUB_WORKSPACE/build-logs/requested.config" --resolved .config \
+          --package-info tmp/.packageinfo --kconfig tmp/.config-package.in \
+          --output "$GITHUB_WORKSPACE/build-logs/requested-config-report.json"
+        grep -q '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_clx_s20p=y$' .config
+        test "$(grep -Ec '^CONFIG_TARGET_DEVICE_.*=y$' .config)" -eq 1
+        grep -q '^CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y$' .config
+        grep -q '^CONFIG_MTK_MT_WIFI_MT7986_20260601=y$' .config
+        grep -q '^CONFIG_MTK_FIRST_IF_IPAILNA=y$' .config
+        grep -q '^CONFIG_MTK_WIFI_SKU_TYPE="AX6000"$' .config
+        grep -q "^CONFIG_PACKAGE_luci-theme-${THEME_NAME}=y$" .config
+        cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
+    - name: Prepare kernel and integrate supplied DTS and legacy fix.patch
       run: |
-        cd openwrt
-        SET_IP=${{ github.event.inputs.LAN_IP }}
-        if [[ $SET_IP =~ ^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$ ]]; then
-            #修改immortalwrt.lan关联IP
-            sed -i "s/192\.168\.[0-9]*\.[0-9]*/$SET_IP/g" $(find feeds/luci/modules/luci-mod-system -type f -name "flash.js")
-            #修改默认IP地址
-            sed -i "s/192\.168\.[0-9]*\.[0-9]*/$SET_IP/g" package/base-files/files/bin/config_generate
-            echo "Set LAN IP Address: $SET_IP"
-        else
-            echo "Invalid IP address, use default."
-        fi
-
-    - name: 设置默认主题
-      run: |
-        cd openwrt
-        THEME_NAME="${{ github.event.inputs.Default_Theme }}"
-        cat > package/base-files/files/etc/uci-defaults/99-set-default-theme << EOF
-        #!/bin/sh
-        
-        THEME="$THEME_NAME"
-        
-        if [ -d "/www/luci-static/\$THEME" ]; then
-        	uci set luci.main.mediaurlbase="/luci-static/\$THEME"
-        	uci commit luci
-        fi
-        
-        exit 0
-        EOF
-        chmod +x package/base-files/files/etc/uci-defaults/99-set-default-theme
-        echo "Default theme set to: $THEME_NAME"
-        cat package/base-files/files/etc/uci-defaults/99-set-default-theme
-
-    - name: 使用xdr6078的高功率eeprom
-      if: github.event.inputs.EEPROM == 'true'
-      run: |
-        cd openwrt
-        sed -i 's/CONFIG_MTK_MT7986_NEW_FW=y/# CONFIG_MTK_MT7986_NEW_FW is not set/g' .config
-        grep "CONFIG_MTK_MT7986_NEW_FW" .config
-
-    - name: SSH链接管理
+        set -euo pipefail
+        cd "$TOPDIR"
+        make -j1 target/linux/prepare V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/kernel-prepare.log"
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-hardware.py" \
+          --project "$GITHUB_WORKSPACE" --source "$TOPDIR" \
+          --output "$GITHUB_WORKSPACE/build-logs/hardware" --usb-gpio 24 \
+          2>&1 | tee "$GITHUB_WORKSPACE/build-logs/hardware.log"
+    - name: Optional SSH debugging session
+      if: github.event.inputs.ssh == 'true'
       uses: P3TERX/ssh2actions@v1.0.0
-      if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false') || contains(github.event.action, 'ssh')
       env:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-
-    - name: 下载安装包
-      id: package
+    - name: Download every selected build dependency
       run: |
-        cd openwrt
-        make defconfig
-        make download -j$(nproc)
-        find dl -size -1024c -exec ls -l {} \;
-        find dl -size -1024c -exec rm -f {} \;
-
-    - name: 编译固件
-      id: compile
+        set -euo pipefail
+        cd "$TOPDIR"
+        make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
+    - name: Compile complete firmware with the explicit world target
       run: |
-        cd openwrt
-        echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
-        sed -n '/lan)/,/addr_offset++/ s/.*${ipaddr:-"\([0-9.]\+\)"}.*/\1/p' package/base-files/files/bin/config_generate | tail -n 1 > IP_ADDR
-        [ -s IP_ADDR ] && echo "IP_ADDR=$(cat IP_ADDR)" >> $GITHUB_ENV
-        if grep -q 'CONFIG_MTK_MT7986_NEW_FW=y' .config; then
-                echo "EEPROM=" >> $GITHUB_ENV
-        else
-                echo "EEPROM=-eeprom" >> $GITHUB_ENV
-        fi
-        echo "FILE_DATE=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
-
-    - name: 查看磁盘使用情况
-      if: (!cancelled())
-      run: df -hT
-
-    - name: 整理文件并重命名
-      id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
-      run: | 
-        cd openwrt
-        matched_lines=$(grep '^CONFIG_TARGET.*DEVICE_.*=y' .config | grep -v 'PER_DEVICE' | grep -v 'DEVICE_PACKAGES')
-        mapfile -t devices < <(echo "$matched_lines" | sed -n 's/.*DEVICE_\([^=]*\)=y/\1/p')
-        cd bin/targets/*/*
-        rm -rf packages
-        for val in "${devices[@]}"; do
-                echo "Processing device: $val"
-                for file in *"${val}"*; do
-                        if [ -f "$file" ]; then
-                                suffix="${file#*${val}}"
-                                new_name="${{ env.FILE_DATE }}-${{ env.OPENWRT_NAME }}-${val}${{ env.EEPROM }}${suffix}"
-                                mv "$file" "$new_name"
-                                echo "  Renamed: $file -> $new_name"
-                        fi
-                done
-        done
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
-
-    - name: 打包上传固件到Actions Artifacts
-      uses: actions/upload-artifact@main
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+        set -euo pipefail
+        cd "$TOPDIR"
+        jobs=$(python3 -c 'import os; from pathlib import Path; available=int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:"))); print(max(1, min(os.cpu_count() or 1, available // (2 * 1024 * 1024))))')
+        printf 'Building world with %s jobs\n' "$jobs"
+        make -j"$jobs" world 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-parallel.log" \
+          || make -j1 world V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
+    - name: Verify sysupgrade board metadata and collect firmware
+      id: verify
+      run: |
+        set -euo pipefail
+        cd "$TOPDIR"
+        target=bin/targets/mediatek/filogic
+        mapfile -t images < <(find "$target" -maxdepth 1 -type f -name '*clx_s20p*sysupgrade.bin' -size +1M -print)
+        test "${#images[@]}" -eq 1
+        staging_dir/host/bin/fwtool -i "$GITHUB_WORKSPACE/build-logs/sysupgrade-metadata.json" "${images[0]}"
+        python3 - "$GITHUB_WORKSPACE/build-logs/sysupgrade-metadata.json" <<'PY'
+        import json
+        import sys
+        metadata = json.load(open(sys.argv[1], encoding='utf-8'))
+        if 'clx,s20p' not in metadata.get('supported_devices', []):
+            raise SystemExit('Produced firmware does not advertise clx,s20p compatibility')
+        PY
+        mapfile -t manifests < <(find "$target" -maxdepth 1 -type f -name '*.manifest' -print)
+        test "${#manifests[@]}" -eq 1
+        python3 "$GITHUB_WORKSPACE/scripts/s20p-config-report.py" \
+          --requested "$GITHUB_WORKSPACE/build-logs/requested.config" --resolved .config \
+          --package-info tmp/.packageinfo --kconfig tmp/.config-package.in --manifest "${manifests[0]}" \
+          --output "$GITHUB_WORKSPACE/build-logs/final-image-package-report.json"
+        find "$target" -maxdepth 1 -type f -exec cp -t "$GITHUB_WORKSPACE/firmware-output/" {} +
+        cp .config "$GITHUB_WORKSPACE/firmware-output/resolved.config"
+        cp "$GITHUB_WORKSPACE/build-logs/"{source-commit.txt,project-inputs.sha256,requested-config-report.json,final-image-package-report.json,eeprom-input.json,sysupgrade-metadata.json,package-source-commits.txt} "$GITHUB_WORKSPACE/firmware-output/"
+        cp -a "$GITHUB_WORKSPACE/build-logs/hardware" "$GITHUB_WORKSPACE/firmware-output/hardware-inputs"
+        {
+          printf 'CLX S20P AX6000; LAN %s; LuCI theme %s.\n' "$LAN_IP" "$THEME_NAME"
+          printf 'Project commit: %s\nFirmware source: %s\n' "$GITHUB_SHA" "$SOURCE_COMMIT"
+          printf 'All supplied project inputs were processed. Project EEPROM is used in BIN mode with local factory MACs preserved.\n'
+          printf 'Compilation and automatic checks passed. Physical boot, radio calibration, ports, USB and stability still require device testing.\n'
+          printf 'The EEPROM input is calibration data; never flash it as a sysupgrade image or overwrite factory with it.\n'
+        } > "$GITHUB_WORKSPACE/firmware-output/README.txt"
+        cd "$GITHUB_WORKSPACE/firmware-output"
+        find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+        sha256sum -c SHA256SUMS > "$GITHUB_WORKSPACE/build-logs/output-checksums.log"
+        cd "$GITHUB_WORKSPACE"
+        tar -czf release-output/CLX-S20P-complete-firmware.tar.gz -C firmware-output .
+        cp "$TOPDIR/${images[0]}" release-output/
+        (cd release-output && sha256sum *.bin *.tar.gz > SHA256SUMS)
+        tag="$(date +%Y.%m.%d-%H%M)-${OPENWRT_NAME}-${UPLOAD_TAG_NAME}-eeprom-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        printf 'release_tag=%s\nstatus=success\n' "$tag" >> "$GITHUB_OUTPUT"
+        cat firmware-output/README.txt >> "$GITHUB_STEP_SUMMARY"
+        {
+          printf 'Source repository: %s\nSource commit: %s\nProject commit: %s\n' "$REPO_URL" "$SOURCE_COMMIT" "$GITHUB_SHA"
+          printf 'LAN: %s\nTheme: %s\nProject EEPROM: enabled, factory MACs preserved.\n' "$LAN_IP" "$THEME_NAME"
+          printf 'Built using the explicit make world target; board metadata and checksums passed.\n'
+          printf 'The archive includes resolved config, project input hashes, EEPROM and DTS/patch integration reports.\n'
+          printf 'Successful compilation does not replace physical boot, Wi-Fi, USB, ports and stability tests.\n'
+        } > release.txt
+    - name: Upload verified firmware
+      if: steps.verify.outputs.status == 'success'
+      uses: actions/upload-artifact@v4
       with:
-        name: ${{ env.FILE_DATE }}-${{ env.OPENWRT_NAME }}-${{ env.UPLOAD_TAG_NAME }}${{ env.EEPROM }}
-        path: ${{ env.FIRMWARE }}
-
-    - name: 生成固件Release标签
-      id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
-      run: |
-        touch release.txt
-        echo "- 使用源码：${{ env.REPO_URL }}" >> release.txt
-        echo "- 使用分支：${{ env.REPO_BRANCH }}" >> release.txt
-        echo "- 登录地址：${{ env.IP_ADDR }}" >> release.txt
-        if [[ "${{ env.EEPROM }}" == '-eeprom' ]]; then
-               echo "- 使用xdr6078高功率eeprom" >> release.txt
-        else
-               echo "- 未使用高功率eeprom" >> release.txt
-        fi
-        echo "release_tag=${{ env.FILE_DATE }}-${{ env.OPENWRT_NAME }}-${{ env.UPLOAD_TAG_NAME }}${{ env.EEPROM }}" >> $GITHUB_OUTPUT
-        echo "status=success" >> $GITHUB_OUTPUT
-
-    - name: 发布固件至Release
-      uses: softprops/action-gh-release@master
-      if: steps.tag.outputs.status == 'success' && !cancelled()
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        name: CLX-S20P-complete-project-eeprom-${{ github.run_number }}-${{ github.run_attempt }}
+        path: firmware-output/
+        if-no-files-found: error
+        retention-days: 14
+    - name: Publish verified firmware release
+      if: steps.verify.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
+      uses: softprops/action-gh-release@v2
       with:
-        files: ${{ env.FIRMWARE }}/*
-        name: ${{ env.FILE_DATE }}-${{ env.OPENWRT_NAME }}-${{ env.UPLOAD_TAG_NAME }}${{ env.EEPROM }}
-        tag_name: ${{ steps.tag.outputs.release_tag }}
+        name: ${{ steps.verify.outputs.release_tag }}
+        tag_name: ${{ steps.verify.outputs.release_tag }}
+        target_commitish: ${{ github.sha }}
         body_path: release.txt
+        fail_on_unmatched_files: true
+        files: |
+          release-output/*.bin
+          release-output/*.tar.gz
+          release-output/SHA256SUMS
+    - name: Collect final diagnostics
+      if: always()
+      run: |
+        mkdir -p build-logs
+        df -hT > build-logs/disk-usage.txt
+        if [ -d "$TOPDIR/.git" ]; then
+          git -C "$TOPDIR" diff --binary > build-logs/final-source-changes.patch
+          git -C "$TOPDIR" status --short > build-logs/final-source-status.txt
+          if [ -f "$TOPDIR/.config" ]; then cp "$TOPDIR/.config" build-logs/final.config; fi
+          if [ -d "$TOPDIR/logs" ]; then cp -a "$TOPDIR/logs" build-logs/openwrt-logs; fi
+        fi
+    - name: Upload build and hardware diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: CLX-S20P-build-logs-${{ github.run_number }}-${{ github.run_attempt }}
+        path: build-logs/
+        if-no-files-found: warn
+        retention-days: 14
