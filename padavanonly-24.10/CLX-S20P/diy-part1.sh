@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 #
 # nss
 # 第三方插件源码
@@ -211,6 +211,37 @@ mv "$VANTAGE_TMP/luci-app-vantage" ./luci-app-vantage
 rm -rf "$VANTAGE_TMP"
 
 echo "已添加 luci-theme-vantage、luci-app-vantage"
+
+# Install every direct source before DIY2 resolves feed precedence.
+# OpenAppFilter uses jjm2473/dev7 above; destan19 defines the same packages.
+git clone --depth 1 -b main https://github.com/sbwml/luci-app-openlist2.git openlist
+git clone --depth 1 https://github.com/EasyTier/luci-app-easytier.git luci-app-easytier
+git clone --depth 1 https://github.com/gdy666/luci-app-lucky.git lucky
+git clone --depth 1 https://github.com/sbwml/luci-app-quickfile.git quickfile
+git clone --depth 1 https://github.com/eamonxg/luci-theme-shadcn.git luci-theme-shadcn
+git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git luci-theme-argon
+
+FLUENT_TMP=.luci-theme-fluent-src
+git clone --depth 1 https://github.com/LazuliKao/luci-theme-fluent.git "$FLUENT_TMP"
+for source in "$FLUENT_TMP"/package/*; do
+    [ -d "$source" ] || continue
+    destination=$(basename "$source")
+    [ ! -e "$destination" ] || { echo "Duplicate direct source: $destination" >&2; exit 1; }
+    mv "$source" "$destination"
+done
+rm -rf "$FLUENT_TMP"
+
+# FUjr's feed now supplies qmodem, not the requested luci-app-modem.
+# Keep the original modem UI together with its MHI and Quectel-CM recipes.
+# Import only these packages; the repository also contains unrelated ROOTer trees.
+MODEM_TMP=.siriling-modem-src
+git clone --depth 1 -b main https://github.com/Siriling/5G-Modem-Support.git "$MODEM_TMP"
+for pkg in luci-app-modem quectel_MHI quectel_cm_5G; do
+    test -f "$MODEM_TMP/$pkg/Makefile"
+    [ ! -e "$pkg" ] || { echo "Duplicate modem source: $pkg" >&2; exit 1; }
+    mv "$MODEM_TMP/$pkg" "$pkg"
+done
+rm -rf "$MODEM_TMP"
 
 cd ../..
 

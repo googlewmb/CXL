@@ -1,0 +1,9 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.dts text eol=lf
+*.patch text eol=lf
+*.buildinfo text eol=lf
+*.default text eol=lf
+*.md text eol=lf
+*.bin binary
