@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Account for requested config symbols instead of silently dropping them."""
 import argparse
+import glob
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 
 def config(path):
     result = {}
@@ -29,6 +32,48 @@ def installed_package_names(package_info):
     return result
 
 
+def package_kconfig_symbols(kconfig):
+    """Follow generated Kconfig source directives within the OpenWrt tree."""
+    entry = Path(kconfig).resolve()
+    # OpenWrt generates tmp/.config-package.in. Keep plain test fixtures local.
+    root = entry.parent.parent if entry.parent.name == 'tmp' else entry.parent
+    visited = set()
+    symbols = set()
+
+    def read(path):
+        path = path.resolve()
+        if not path.is_relative_to(root):
+            raise ValueError('Kconfig source leaves the OpenWrt tree: ' + str(path))
+        if path in visited:
+            return
+        visited.add(path)
+        text = path.read_text(encoding='utf-8')
+        symbols.update(re.findall(r'^\s*(?:menu)?config\s+(PACKAGE_\S+)', text, re.M))
+        for line in text.splitlines():
+            if not re.match(r'^\s*(?:source|rsource|osource|orsource)\s+', line):
+                continue
+            fields = shlex.split(line, comments=True)
+            if len(fields) != 2:
+                raise ValueError('Unsupported Kconfig source directive: ' + line)
+            directive, pattern = fields
+            pattern = pattern.replace('$(TOPDIR)', str(root))
+            pattern = pattern.replace('$' + '{TOPDIR}', str(root)).replace('$TOPDIR', str(root))
+            pattern = os.path.expandvars(pattern)
+            if '$' in pattern:
+                raise ValueError('Unresolved variable in Kconfig source: ' + pattern)
+            base = path.parent if directive in ('rsource', 'orsource') else root
+            matches = sorted(glob.glob(str(base / pattern)))
+            if not matches and directive in ('source', 'rsource'):
+                # OpenWrt uses source globs for optional package fragments.
+                if not glob.has_magic(pattern):
+                    raise ValueError('Missing Kconfig source: ' + pattern)
+            for child in matches:
+                read(Path(child))
+
+    read(entry)
+    return symbols
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--requested', required=True)
@@ -46,9 +91,7 @@ def main():
         raise SystemExit('Package metadata is empty; refusing an unverifiable configuration report')
     package_options = set()
     if args.kconfig:
-        package_options = set(re.findall(
-            r'^\s*(?:menu)?config\s+(PACKAGE_\S+)',
-            Path(args.kconfig).read_text(encoding='utf-8'), re.M))
+        package_options = package_kconfig_symbols(args.kconfig)
     manifest_names = None
     if args.manifest:
         manifest_names = {line.split()[0] for line in
@@ -64,8 +107,9 @@ def main():
             # PACKAGE_* also contains application features such as
             # luci-app-passwall_INCLUDE_* and TAR_*. They are not packages.
             known_option = key.removeprefix('CONFIG_') in package_options
-            parent_option = any(package.lower().startswith(name.lower() + '_') for name in names)
-            if not known_option and not parent_option:
+            # The generated Kconfig contains package sub-options too. A name
+            # prefix alone must not make a deleted package or a typo valid.
+            if not known_option:
                 missing_candidates.append(package)
         if (manifest_names is not None and package in names and want == 'y'
                 and got == 'y' and installed_names[package] not in manifest_names):
@@ -95,8 +139,8 @@ def main():
     if missing_manifest:
         raise SystemExit('Requested packages are absent from the image manifest: ' + ', '.join(missing_manifest))
     if missing_candidates:
-        print('WARNING: Requested symbols unavailable in package metadata (review compatibility): '
-              + ', '.join(sorted(missing_candidates)))
+        raise SystemExit('Requested package symbols are unavailable in package metadata/Kconfig: '
+                         + ', '.join(sorted(missing_candidates)))
     print('All requested packages present in package metadata remain selected for the image.')
 
 if __name__ == '__main__':

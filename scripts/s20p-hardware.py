@@ -175,6 +175,17 @@ def validate(data, usb, label):
         require(data.get(key) == value, f'{label}: {key}: expected {value!r}, found {data.get(key)!r}')
 
 
+def validate_hnat(tree):
+    nodes = [n for n in tree.nodes if tree.has(n, 'mtketh-wan')]
+    require(len(nodes) == 1, 'Current proprietary HNAT node must be retained')
+    values = {p: tree.string(nodes[0], p) for p in
+              ['mtketh-wan', 'mtketh-lan', 'mtketh-lan2', 'mtketh-ppd', 'status']}
+    require(values == {'mtketh-wan': 'eth1', 'mtketh-lan': 'lan', 'mtketh-lan2': 'none',
+                       'mtketh-ppd': 'eth0', 'status': 'okay'},
+            'HNAT topology must match six DSA LAN ports and GMAC1 WAN')
+    return values
+
+
 def compile_tree(dts, output, kernel=None):
     compile_input = dts
     if kernel is not None:
@@ -253,11 +264,32 @@ def main():
     parser.add_argument('--source', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--usb-gpio', choices=[17, 24], default=24, type=int)
+    parser.add_argument('--verify-final', action='store_true',
+                        help='Validate the compiled image DTB without changing any source inputs')
     args = parser.parse_args()
     project, source, output = args.project.resolve(), args.source.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    for tool in ['dtc', 'fdtget', 'git']:
+    for tool in (['fdtget'] if args.verify_final else ['dtc', 'fdtget', 'git']):
         require(shutil.which(tool), f'Required command unavailable: {tool}')
+    if args.verify_final:
+        candidates = sorted(p for p in source.glob(
+            'build_dir/target-*/linux-mediatek_filogic/image-mt7986a-clx-s20p.dtb') if p.is_file())
+        require(len(candidates) == 1, f'Expected one final S20P image DTB, found {candidates}')
+        final = candidates[0]
+        tree = Fdt(final)
+        topology = board(tree)
+        validate(topology, args.usb_gpio, 'Final firmware image DTB')
+        require(topology['memory_device_type'] == 'memory', 'Final DTB must retain memory device_type')
+        acceleration = validate_hnat(tree)
+        record = {'status': 'passed', 'dtb': str(final.relative_to(source)),
+                  'dtb_sha256': sha(final), 'usb_gpio_selected': args.usb_gpio,
+                  'compiled_image_topology': topology, 'retained_hnat': acceleration,
+                  'scope': 'Validates the DTB used by OpenWrt image generation; physical hardware tests remain required.'}
+        (output / 'final-image-dtb.json').write_text(
+            json.dumps(record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        shutil.copyfile(final, output / 'final-image-mt7986a-clx-s20p.dtb')
+        print(f'Final image DTB topology validated; USB VBUS GPIO{args.usb_gpio}; SHA256={sha(final)}')
+        return
     user_dts = project / 'padavanonly-24.10/clx_s20p_device_tree.dts'
     source_dts = source / 'target/linux/mediatek/dts-ext/mt7986a-clx-s20p.dts'
     require(user_dts.is_file() and source_dts.is_file(), 'Missing supplied or current S20P DTS')
@@ -292,13 +324,7 @@ def main():
     integrated = board(integrated_tree)
     validate(integrated, args.usb_gpio, 'Integrated current kernel board')
     require(integrated['memory_device_type'] == 'memory', 'Preserve current kernel memory device_type')
-    hnat_nodes = [n for n in integrated_tree.nodes if integrated_tree.has(n, 'mtketh-wan')]
-    require(len(hnat_nodes) == 1, 'Current proprietary HNAT node must be retained')
-    hnat = hnat_nodes[0]
-    hnat_values = {p: integrated_tree.string(hnat, p) for p in
-                   ['mtketh-wan', 'mtketh-lan', 'mtketh-lan2', 'mtketh-ppd', 'status']}
-    require(hnat_values == {'mtketh-wan': 'eth1', 'mtketh-lan': 'lan', 'mtketh-lan2': 'none',
-                           'mtketh-ppd': 'eth0', 'status': 'okay'}, 'HNAT topology must match six DSA LAN ports and GMAC1 WAN')
+    hnat_values = validate_hnat(integrated_tree)
     patch_report = legacy_patch_report(project, source, output, integrated)
     report = {'status': 'passed', 'tools': {t: command([t, '--version'], check=False).stdout.strip() for t in ['dtc', 'fdtget']},
               'prepared_kernel': str(kernel.relative_to(source)), 'input_dts_sha256': sha(user_dts),
